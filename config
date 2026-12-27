@@ -31,9 +31,9 @@ ngx_module_order="$ngx_addon_name \
 
 if [ "$ngx_module_link" != DYNAMIC -a $HTTP_REALIP = YES ]; then
     # ngx_module_order doesn't work with static modules.
-    last=ngx_http_realip_module
+    ngx_http_server_redirect_last=ngx_http_realip_module
 
     HTTP_MODULES=`echo $HTTP_MODULES \
                   | sed "s/$ngx_module_name//" \
-                  | sed "s/$last/$ngx_module_name $last/"`
+                  | sed "s/$ngx_http_server_redirect_last/$ngx_module_name $ngx_http_server_redirect_last/"`
 fi

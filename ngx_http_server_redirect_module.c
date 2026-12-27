@@ -47,21 +47,21 @@ static ngx_int_t ngx_http_server_redirect_handle_server_redirect(
 static ngx_int_t ngx_http_server_redirect_handle_schedule_redirect(
     ngx_http_request_t *r);
 static ngx_int_t ngx_http_server_redirect_set_virtual_server(
-    ngx_http_request_t *r, ngx_str_t *host);
+    ngx_http_request_t *r, ngx_str_t *host, in_port_t port);
 static ngx_int_t ngx_http_server_redirect_find_virtual_server(
     ngx_connection_t *c, ngx_http_virtual_names_t *virtual_names,
     ngx_str_t *host, ngx_http_request_t *r, ngx_http_core_srv_conf_t **cscfp);
 static ngx_int_t ngx_http_server_redirect_init(ngx_conf_t *cf);
 
 
-static ngx_str_t  ngx_http_server_redirect_original_host
-                    = ngx_string("server_redirect_original_host");
-#if nginx_version >= 1029004
-static ngx_str_t  ngx_http_server_redirect_original_port
-                    = ngx_string("server_redirect_original_port");
+static ngx_str_t  ngx_http_server_redirect_original_host =
+    ngx_string("server_redirect_original_host");
+#if defined(nginx_version) && nginx_version >= 1029004
+static ngx_str_t  ngx_http_server_redirect_original_port =
+    ngx_string("server_redirect_original_port");
 #endif
 static ngx_uint_t  ngx_http_server_redirect_original_host_index;
-#if nginx_version >= 1029004
+#if defined(nginx_version) && nginx_version >= 1029004
 static ngx_uint_t  ngx_http_server_redirect_original_port_index;
 #endif
 
@@ -87,7 +87,7 @@ static ngx_command_t  ngx_http_server_redirect_commands[] = {
       offsetof(ngx_http_server_redirect_conf_t, schedule_redirect),
       NULL },
 
-    ngx_null_command
+      ngx_null_command
 };
 
 
@@ -144,7 +144,7 @@ ngx_http_server_redirect_add_variables(ngx_conf_t *cf)
 
     ngx_http_server_redirect_original_host_index = n;
 
-#if nginx_version >= 1029004
+#if defined(nginx_version) && nginx_version >= 1029004
 
     var = ngx_http_add_variable(cf, &ngx_http_server_redirect_original_port,
                                 NGX_HTTP_VAR_CHANGEABLE);
@@ -181,7 +181,7 @@ ngx_http_server_redirect_null_variable(ngx_http_request_t *r,
 static char *
 ngx_http_server_redirect(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
 {
-    ngx_http_server_redirect_conf_t  *srcf = conf;
+    ngx_http_server_redirect_conf_t *srcf = conf;
     ngx_http_server_redirect_rule_t  *rule;
 
     ngx_str_t                        *value;
@@ -309,23 +309,22 @@ ngx_http_server_redirect_init(ngx_conf_t *cf)
 static ngx_int_t
 ngx_http_server_redirect_handler(ngx_http_request_t *r)
 {
+    ngx_int_t                         rc;
     ngx_http_server_redirect_conf_t  *srcf;
 
-    srcf = ngx_http_get_module_srv_conf(r, ngx_http_server_redirect_module);
+    for ( ;; ) {
+        srcf = ngx_http_get_module_srv_conf(r, ngx_http_server_redirect_module);
 
-    if (srcf->rules
-        && ngx_http_server_redirect_handle_server_redirect(r, srcf) == NGX_OK)
-    {
-        return ngx_http_server_redirect_handler(r);
+        rc = ngx_http_server_redirect_handle_server_redirect(r, srcf);
+
+        if (rc == NGX_DECLINED && srcf->schedule_redirect == 1) {
+            rc = ngx_http_server_redirect_handle_schedule_redirect(r);
+        }
+
+        if (rc != NGX_OK) {
+            return rc;
+        }
     }
-
-    if (srcf->schedule_redirect == 1
-        && ngx_http_server_redirect_handle_schedule_redirect(r) == NGX_OK)
-    {
-        return ngx_http_server_redirect_handler(r);
-    }
-
-    return NGX_DECLINED;
 }
 
 
@@ -335,8 +334,8 @@ ngx_http_server_redirect_handle_server_redirect(ngx_http_request_t *r,
 {
     ngx_http_server_redirect_rule_t  *rules;
     ngx_str_t                         server;
+    in_port_t                         port;
     ngx_uint_t                        i;
-    ngx_http_server_redirect_ctx_t   *ctx;
 #if !(NGX_EXPR)
     ngx_str_t                         val;
 #endif
@@ -357,7 +356,7 @@ ngx_http_server_redirect_handle_server_redirect(ngx_http_request_t *r,
             continue;
         }
 #else
-        if (rules[i].filter) {
+        if (rules[i].filter != NULL) {
             if (ngx_http_complex_value(r, rules[i].filter, &val) != NGX_OK) {
                 return NGX_ERROR;
             }
@@ -390,56 +389,32 @@ ngx_http_server_redirect_handle_server_redirect(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
-#if nginx_version >= 1029004
-
-    if (ngx_http_validate_host(&server, NULL, r->pool, 0) != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "server redirect: ignore server redirect "
-                      "due to validate host failure");
-        return NGX_DECLINED;
-    }
-
+#if defined(nginx_version) && nginx_version >= 1029004
+    rc = ngx_http_validate_host(&server, &port, r->pool, 0);
 #else
-
-    if (ngx_http_validate_host(&server, r->pool, 0) != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "server redirect: ignore server redirect "
-                      "due to validate host failure");
-        return NGX_DECLINED;
-    }
-
+    port = 0;
+    rc = ngx_http_validate_host(&server, r->pool, 0);
 #endif
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_server_redirect_module);
-
-    if (ctx == NULL) {
-        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_server_redirect_ctx_t));
-        if (ctx == NULL) {
-            return NGX_ERROR;
-        }
-
-        ngx_http_set_ctx(r, ctx, ngx_http_server_redirect_module);
-    }
-
-    if (ctx->redirect_count > 3) {
+    if (rc == NGX_DECLINED) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "server redirect: too many redirects");
-        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return NGX_DONE;
+                      "server redirect: ignore server redirect "
+                      "due to validate host failure");
     }
 
-    rc = ngx_http_server_redirect_set_virtual_server(r, &server);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    rc = ngx_http_server_redirect_set_virtual_server(r, &server, port);
     if (rc == NGX_ERROR) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "server redirect: failed to redirect server");
-        return NGX_ERROR;
     }
 
-    if (rc == NGX_DECLINED) {
-        return NGX_DECLINED;
+    if (rc != NGX_OK) {
+        return rc;
     }
-
-    ctx->redirect_count++;
 
     ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
                   "server redirect: redirect to new server with host %V",
@@ -452,102 +427,88 @@ ngx_http_server_redirect_handle_server_redirect(ngx_http_request_t *r,
 static ngx_int_t
 ngx_http_server_redirect_handle_schedule_redirect(ngx_http_request_t *r)
 {
-    ngx_http_server_redirect_ctx_t   *ctx;
-    size_t                            host_len;
-    ngx_str_t                         new_host, new_uri, new_unparsed_uri;
-    u_char                           *p;
-    ngx_int_t                         rc;
+    u_char     *p, *last, *src, *dst;
+    ngx_int_t   rc;
+    in_port_t   port;
+    ngx_str_t   new_host, raw_host, new_uri, new_unparsed_uri;
 
-    if (r->uri.len <= 2) {
+    if (r->uri.len <= 2 || r->unparsed_uri.len <= 2
+        || r->uri.data[0] != '/' || r->unparsed_uri.data[0] != '/')
+    {
         return NGX_DECLINED;
     }
 
-    p = (u_char *) ngx_strchr(r->uri.data + 1, '/');
-
-    if (p == NULL) {
-        return NGX_DECLINED;
-    }
-
-    host_len = p - (r->uri.data + 1);
-    if (host_len == 0) {
-        return NGX_DECLINED;
-    }
-
-    new_host.len = host_len;
+    last = r->uri.data + r->uri.len;
     new_host.data = r->uri.data + 1;
-
-#if nginx_version >= 1029004
-
-    if (ngx_http_validate_host(&new_host, NULL, r->pool, 0) != NGX_OK) {
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "schedule redirect: invalid host %V", &new_host);
+    p = ngx_strlchr(new_host.data, last, '/');
+    if (p == NULL || p == new_host.data) {
         return NGX_DECLINED;
     }
 
-#else
+    new_host.len = p - new_host.data;
+    new_uri.data = p;
+    new_uri.len = last - p;
 
-    if (ngx_http_validate_host(&new_host, r->pool, 0) != NGX_OK) {
-
-        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "schedule redirect: invalid host %V", &new_host);
+    /* Strip the same path segment from both URIs, preserving raw arguments. */
+    last = r->unparsed_uri.data + r->unparsed_uri.len;
+    raw_host.data = r->unparsed_uri.data + 1;
+    p = ngx_strlchr(raw_host.data, last, '/');
+    if (p == NULL || p == raw_host.data
+        || ngx_strlchr(raw_host.data, p, '?') != NULL
+        || ngx_strlchr(raw_host.data, p, '#') != NULL)
+    {
         return NGX_DECLINED;
     }
 
-#endif
+    raw_host.len = p - raw_host.data;
+    new_unparsed_uri.data = p;
+    new_unparsed_uri.len = last - p;
 
-    ctx = ngx_http_get_module_ctx(r, ngx_http_server_redirect_module);
-
-    if (ctx == NULL) {
-        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_server_redirect_ctx_t));
-        if (ctx == NULL) {
+    if (r->quoted_uri && raw_host.len > new_host.len) {
+        src = raw_host.data;
+        dst = ngx_pnalloc(r->pool, raw_host.len);
+        if (dst == NULL) {
             return NGX_ERROR;
         }
 
-        ngx_http_set_ctx(r, ctx, ngx_http_server_redirect_module);
+        raw_host.data = dst;
+        ngx_unescape_uri(&dst, &src, raw_host.len, 0);
+        raw_host.len = dst - raw_host.data;
     }
 
-    if (ctx->redirect_count > 3) {
+    if (raw_host.len != new_host.len
+        || ngx_memcmp(raw_host.data, new_host.data, new_host.len) != 0)
+    {
+        return NGX_DECLINED;
+    }
+
+#if defined(nginx_version) && nginx_version >= 1029004
+    rc = ngx_http_validate_host(&new_host, &port, r->pool, 0);
+#else
+    port = 0;
+    rc = ngx_http_validate_host(&new_host, r->pool, 0);
+#endif
+
+    if (rc == NGX_DECLINED) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
-                      "schedule redirect: too many redirects");
-        ngx_http_finalize_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return NGX_DONE;
+                      "schedule redirect: invalid host %V", &new_host);
     }
 
-    rc = ngx_http_server_redirect_set_virtual_server(r, &new_host);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
+    rc = ngx_http_server_redirect_set_virtual_server(r, &new_host, port);
     if (rc == NGX_ERROR) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
                       "schedule redirect: failed to redirect server");
-        return NGX_ERROR;
     }
 
-    if (rc == NGX_DECLINED) {
-        return NGX_DECLINED;
+    if (rc != NGX_OK) {
+        return rc;
     }
-
-    ctx->redirect_count++;
-
-    new_uri.len = r->uri.len - 1 - host_len;
-    new_uri.data = p;
 
     r->uri = new_uri;
-
-    /* perform the same processing again for r->unparsed_uri */
-
-    p = (u_char *) ngx_strchr(r->unparsed_uri.data + 1, '/');
-
-    if (p == NULL) {
-        return NGX_DECLINED;
-    }
-
-    host_len = p - (r->unparsed_uri.data + 1);
-
-    if (host_len == 0) {
-        return NGX_DECLINED;
-    }
-
-    new_unparsed_uri.len = r->unparsed_uri.len - 1 - host_len;
-    new_unparsed_uri.data = p;
-
     r->unparsed_uri = new_unparsed_uri;
 
     ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
@@ -560,16 +521,16 @@ ngx_http_server_redirect_handle_schedule_redirect(ngx_http_request_t *r)
 
 static ngx_int_t
 ngx_http_server_redirect_set_virtual_server(ngx_http_request_t *r,
-    ngx_str_t *host)
+    ngx_str_t *host, in_port_t port)
 {
-    ngx_int_t                   rc;
-    ngx_http_connection_t      *hc;
-    ngx_http_core_loc_conf_t   *clcf;
-    ngx_http_core_srv_conf_t   *cscf;
-    ngx_http_variable_value_t  *vv;
-
-#if nginx_version >= 1029004
-    ngx_uint_t                  port;
+    ngx_int_t                        rc;
+    ngx_http_connection_t           *hc;
+    ngx_http_core_loc_conf_t        *clcf;
+    ngx_http_core_srv_conf_t        *cscf;
+    ngx_http_variable_value_t       *vv;
+    ngx_http_server_redirect_ctx_t  *ctx;
+#if defined(nginx_version) && nginx_version >= 1029004
+    ngx_uint_t                       original_port;
 #endif
 
 #if (NGX_SUPPRESS_WARN)
@@ -588,17 +549,32 @@ ngx_http_server_redirect_set_virtual_server(ngx_http_request_t *r,
         return NGX_DECLINED;
     }
 
+    ctx = ngx_http_get_module_ctx(r, ngx_http_server_redirect_module);
+
+    if (ctx == NULL) {
+        ctx = ngx_pcalloc(r->pool, sizeof(ngx_http_server_redirect_ctx_t));
+        if (ctx == NULL) {
+            return NGX_ERROR;
+        }
+
+        ngx_http_set_ctx(r, ctx, ngx_http_server_redirect_module);
+    }
+
+    if (ctx->redirect_count > 3) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "server redirect: too many redirects");
+        return NGX_HTTP_INTERNAL_SERVER_ERROR;
+    }
+
     rc = ngx_http_server_redirect_find_virtual_server(r->connection,
                                                   hc->addr_conf->virtual_names,
                                                   host, r, &cscf);
 
-    if (rc == NGX_ERROR) {
-        ngx_http_close_request(r, NGX_HTTP_INTERNAL_SERVER_ERROR);
-        return NGX_ERROR;
-    }
-
     if (rc == NGX_DECLINED) {
         cscf = hc->addr_conf->default_server;
+
+    } else if (rc != NGX_OK) {
+        return rc;
     }
 
     r->srv_conf = cscf->ctx->srv_conf;
@@ -608,50 +584,55 @@ ngx_http_server_redirect_set_virtual_server(ngx_http_request_t *r,
 
     ngx_set_connection_log(r->connection, clcf->error_log);
 
-    vv = ngx_http_get_indexed_variable(r,
-                                 ngx_http_server_redirect_original_host_index);
+    if (ctx->redirect_count == 0) {
+        vv = ngx_http_get_indexed_variable(
+            r, ngx_http_server_redirect_original_host_index);
 
-    if (vv) {
-        vv->len = r->headers_in.server.len;
-        vv->data = r->headers_in.server.data;
-        vv->valid = 1;
-        vv->no_cacheable = 0;
-        vv->not_found = 0;
+        if (vv != NULL) {
+            vv->len = r->headers_in.server.len;
+            vv->data = r->headers_in.server.data;
+            vv->valid = 1;
+            vv->no_cacheable = 0;
+            vv->not_found = 0;
+        }
     }
 
-    if (r->headers_in.server.len) {
-        r->headers_in.server = *host;
-    }
+    r->headers_in.server = *host;
 
-    if (r->headers_in.host) {
+    if (r->headers_in.host != NULL) {
         r->headers_in.host->value = *host;
     }
 
-#if nginx_version >= 1029004
+#if defined(nginx_version) && nginx_version >= 1029004
 
-    vv = ngx_http_get_indexed_variable(r,
-                                 ngx_http_server_redirect_original_port_index);
-    if (vv) {
-        vv->len = 0;
-        vv->valid = 1;
-        vv->no_cacheable = 0;
-        vv->not_found = 0;
+    if (ctx->redirect_count == 0) {
+        vv = ngx_http_get_indexed_variable(
+            r, ngx_http_server_redirect_original_port_index);
+        if (vv != NULL) {
+            vv->len = 0;
+            vv->valid = 1;
+            vv->no_cacheable = 0;
+            vv->not_found = 0;
 
-        vv->data = ngx_pnalloc(r->pool, sizeof("65535") - 1);
-        if (vv->data == NULL) {
-            return NGX_ERROR;
-        }
+            vv->data = ngx_pnalloc(r->pool, sizeof("65535") - 1);
+            if (vv->data == NULL) {
+                return NGX_ERROR;
+            }
 
-        port = r->port;
+            original_port = r->port;
 
-        if (port > 0 && port < 65536) {
-            vv->len = ngx_sprintf(vv->data, "%ui", port) - vv->data;
+            if (original_port > 0 && original_port < 65536) {
+                vv->len = ngx_sprintf(vv->data, "%ui", original_port)
+                          - vv->data;
+            }
         }
     }
 
-    r->port = ngx_inet_get_port(r->connection->local_sockaddr);
+    r->port = port;
 
 #endif
+
+    ctx->redirect_count++;
 
     return NGX_OK;
 }
@@ -678,7 +659,7 @@ ngx_http_server_redirect_find_virtual_server(ngx_connection_t *c,
                                   ngx_hash_key(host->data, host->len),
                                   host->data, host->len);
 
-    if (cscf) {
+    if (cscf != NULL) {
         *cscfp = cscf;
         return NGX_OK;
     }
